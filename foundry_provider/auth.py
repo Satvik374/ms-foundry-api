@@ -16,7 +16,11 @@ def _bearer_token(authorization: str | None) -> str:
 
 
 def _matches(presented: str, expected: str) -> bool:
-    return bool(presented and expected) and secrets.compare_digest(presented, expected)
+    if not presented or not expected:
+        return False
+    # compare_digest rejects str values with non-ASCII characters. Encode both
+    # sides so any presented value gets a plain "no match" answer, not a crash.
+    return secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
 async def require_provider_key(
