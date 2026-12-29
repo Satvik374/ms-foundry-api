@@ -7,6 +7,14 @@ from fastapi import Header, Request
 from .config import Settings
 from .errors import ProviderError
 
+# Well-known throwaway keys some local clients send by default. They are only
+# honoured when ALLOW_LOCAL_DUMMY_KEY=true (see Settings) and the request is
+# genuinely local: behind a same-host reverse proxy every remote client also
+# appears to come from 127.0.0.1, so loopback alone is not authentication.
+LOCAL_DUMMY_KEYS = frozenset({"dummy", "test", "none", "sk-ant-dummy", "satviknoob"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_FORWARDING_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip")
+
 
 def _bearer_token(authorization: str | None) -> str:
     if not authorization:
@@ -15,12 +23,23 @@ def _bearer_token(authorization: str | None) -> str:
     return token.strip() if scheme.lower() == "bearer" else ""
 
 
-def _matches(presented: str, expected: str) -> bool:
+def key_matches(presented: str | None, expected: str) -> bool:
     if not presented or not expected:
         return False
     # compare_digest rejects str values with non-ASCII characters. Encode both
     # sides so any presented value gets a plain "no match" answer, not a crash.
     return secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _is_local_dummy_request(request: Request, presented: str) -> bool:
+    if presented.lower() not in LOCAL_DUMMY_KEYS:
+        return False
+    client_host = request.client.host if request.client else ""
+    if client_host not in _LOOPBACK_HOSTS:
+        return False
+    # A forwarding header means a proxy handled this request, so the loopback
+    # peer is the proxy, not necessarily the caller.
+    return not any(request.headers.get(name) for name in _FORWARDING_HEADERS)
 
 
 async def require_provider_key(
@@ -38,22 +57,19 @@ async def require_provider_key(
             code="provider_not_configured",
         )
 
+    # Header credentials only. Keys in the query string end up in proxy and
+    # server logs, browser history, and Referer headers.
     presented = (
         _bearer_token(authorization)
         or api_key
         or x_api_key
         or request.headers.get("anthropic-auth-token")
-        or request.query_params.get("api_key")
-        or request.query_params.get("key")
         or ""
     )
-    if _matches(presented, settings.provider_api_key):
+    if key_matches(presented, settings.provider_api_key):
         return
 
-    client_host = request.client.host if request.client else ""
-    if client_host in {"127.0.0.1", "::1", "localhost", "testclient"} and (
-        presented.lower() in {"dummy", "test", "none", "sk-ant-dummy", "satviknoob"}
-    ):
+    if settings.allow_local_dummy_key and _is_local_dummy_request(request, presented):
         return
 
     raise ProviderError(
@@ -76,7 +92,7 @@ async def require_admin_key(
             error_type="server_error",
             code="admin_unlock_disabled",
         )
-    if not _matches(x_admin_key or "", settings.admin_api_key):
+    if not key_matches(x_admin_key or "", settings.admin_api_key):
         raise ProviderError(
             "Invalid administrator key.",
             status_code=401,

@@ -21,7 +21,7 @@ The included configuration targets:
 | `GET` | `/healthz` | Process health check |
 | `GET` | `/readyz` | Configuration readiness check |
 
-Every `/v1` route requires the provider key as `Authorization: Bearer ...`, `api-key`, or `x-api-key`.
+Every `/v1` route requires the provider key as `Authorization: Bearer ...`, `api-key`, or `x-api-key` (headers only — query-string keys are rejected because they leak into logs; the realtime WebSocket still accepts a query token because browsers cannot set WebSocket headers). Authentication fails closed: an unconfigured or placeholder provider key (`your-api-key-here`) disables the API with `503` instead of accepting a publicly known value, and well-known dummy keys (`dummy`, `test`, ...) are rejected unless `ALLOW_LOCAL_DUMMY_KEY=true` is set for local development — never enable that behind a reverse proxy, where remote clients also appear to come from loopback. Cross-origin browser access is off unless `ALLOWED_ORIGINS` lists specific origins.
 
 ## Local setup
 

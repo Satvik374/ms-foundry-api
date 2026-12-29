@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from .auth import require_admin_key, require_provider_key
+from .auth import key_matches, require_admin_key, require_provider_key
 from .azure_gateway import FoundryGateway, extract_output_text, normalize_content_part
 from .config import Settings, get_settings
 from .errors import ProviderError, provider_error_handler
@@ -249,7 +249,11 @@ def create_app(
     app.state.voicelive_gateway = runtime_voicelive_gateway
     app.add_exception_handler(ProviderError, provider_error_handler)
 
-    cors_origins = runtime_settings.cors_origins or ["*"]
+    # No wildcard default: the dashboard is same-origin and API clients are
+    # not browsers, so cross-origin browser access is opt-in via
+    # ALLOWED_ORIGINS. "*" would let any website spend the provider key from
+    # a visitor's browser if it ever obtained one.
+    cors_origins = runtime_settings.cors_origins
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
@@ -471,8 +475,14 @@ def create_app(
         )
 
     async def _authenticate_ws(websocket: WebSocket) -> bool:
+        # Fail closed like the HTTP routes: an unconfigured provider key must
+        # not turn the realtime voice endpoint into an open Azure spend.
+        # Browser WebSocket clients cannot set headers, so the query token
+        # stays supported here (only here); comparison is timing-safe, an
+        # empty token never matches, and the admin key is not a provider
+        # credential.
         if not runtime_settings.provider_api_key:
-            return True
+            return False
         token = websocket.query_params.get("api_key") or websocket.query_params.get("token")
         if not token:
             auth_header = websocket.headers.get("authorization", "")
@@ -480,7 +490,7 @@ def create_app(
                 token = auth_header[7:].strip()
             else:
                 token = websocket.headers.get("api-key") or websocket.headers.get("x-api-key")
-        return token in {runtime_settings.provider_api_key, runtime_settings.admin_api_key}
+        return key_matches(token, runtime_settings.provider_api_key)
 
     @app.websocket("/v1/realtime")
     @app.websocket("/api/realtime/ws")

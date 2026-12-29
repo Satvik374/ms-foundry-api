@@ -9,6 +9,22 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 load_dotenv(override=True)
 
+# Values shipped in .env.example / docs. Copying the example file without
+# replacing them must not turn a publicly known string into a working
+# credential, so they are treated as "not configured" (fail closed).
+PLACEHOLDER_KEYS = frozenset(
+    {
+        "your-api-key-here",
+        "your-admin-key-here",
+        "your-provider-api-key",
+        "your_admin_api_key",
+        "changeme",
+        "change-me",
+        "placeholder",
+        "example",
+    }
+)
+
 
 class Settings(BaseSettings):
     """Runtime configuration loaded from environment variables or a local .env file."""
@@ -39,6 +55,11 @@ class Settings(BaseSettings):
     provider_model_id: str = "gpt-6"
     provider_api_key: str = ""
     admin_api_key: str = ""
+    # Explicit opt-in for local development only: accept well-known dummy keys
+    # ("dummy", "test", ...) from loopback clients. Never enable behind a
+    # reverse proxy -- proxied remote clients also appear to come from
+    # loopback. Defaults off; the real provider key works locally too.
+    allow_local_dummy_key: bool = False
     public_base_url: str = ""
 
     azure_tenant_id: str = ""
@@ -75,6 +96,14 @@ class Settings(BaseSettings):
                 "FOUNDRY_PROJECT_ENDPOINT must be a Foundry project endpoint"
             )
         return endpoint
+
+    @field_validator("provider_api_key", "admin_api_key")
+    @classmethod
+    def reject_placeholder_keys(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned.lower() in PLACEHOLDER_KEYS:
+            return ""
+        return cleaned
 
     @field_validator(
         "foundry_agent_name",
