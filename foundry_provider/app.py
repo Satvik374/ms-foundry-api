@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import time
 import uuid
@@ -19,6 +20,7 @@ from .auth import key_matches, require_admin_key, require_provider_key
 from .azure_gateway import FoundryGateway, extract_output_text, normalize_content_part
 from .config import Settings, get_settings
 from .errors import ProviderError, provider_error_handler
+from .ratelimit import SlidingWindowLimiter
 from .schemas import ChatCompletionsRequest, ResponsesRequest, SpeechRequest
 from .speech_gateway import SpeechGateway
 from .voicelive_gateway import VoiceLiveGateway
@@ -218,6 +220,133 @@ def _anthropic_to_foundry_payload(
     return payload
 
 
+_RATE_LIMIT_EXEMPT_PATHS = frozenset({"/healthz", "/readyz"})
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+
+class AbuseLimitMiddleware:
+    """Outermost guard: per-client rate limits and a real body-size cap.
+
+    The body cap counts bytes as they actually arrive. Checking only the
+    Content-Length header (as the inner middleware still does) lets a
+    chunked upload with no Content-Length stream an unbounded body into
+    the JSON parsers. Bodies are buffered up to the cap and replayed to
+    the app, which is fine for this JSON API (default cap 2 MB).
+
+    Clients are keyed by peer IP only; forwarding headers are spoofable
+    and are never trusted for identity here.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        settings: Settings,
+        request_limiter: SlidingWindowLimiter,
+        auth_failure_limiter: SlidingWindowLimiter,
+    ) -> None:
+        self.app = app
+        self.settings = settings
+        self.request_limiter = request_limiter
+        self.auth_failure_limiter = auth_failure_limiter
+
+    async def _reject(
+        self, send: Any, error: ProviderError, retry_after: float | None = None
+    ) -> None:
+        body = json.dumps(error.as_dict()).encode()
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            (b"x-content-type-options", b"nosniff"),
+        ]
+        if retry_after is not None:
+            headers.append((b"retry-after", str(max(1, math.ceil(retry_after))).encode()))
+        await send({"type": "http.response.start", "status": error.status_code, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        if path in _RATE_LIMIT_EXEMPT_PATHS or method == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        client_key = client[0] if client else "unknown"
+
+        retry_after = self.auth_failure_limiter.retry_after(client_key)
+        if retry_after is not None:
+            await self._reject(
+                send,
+                ProviderError(
+                    "Too many failed authentication attempts. Try again shortly.",
+                    status_code=429,
+                    error_type="rate_limit_error",
+                    code="auth_rate_limited",
+                ),
+                retry_after,
+            )
+            return
+
+        retry_after = self.request_limiter.hit(client_key)
+        if retry_after is not None:
+            await self._reject(
+                send,
+                ProviderError(
+                    "Rate limit exceeded. Try again shortly.",
+                    status_code=429,
+                    error_type="rate_limit_error",
+                    code="rate_limited",
+                ),
+                retry_after,
+            )
+            return
+
+        if method in _BODY_METHODS:
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                if message["type"] != "http.request":
+                    continue
+                body.extend(message.get("body", b""))
+                if len(body) > self.settings.max_request_bytes:
+                    await self._reject(
+                        send,
+                        ProviderError(
+                            "Request body is too large.",
+                            status_code=413,
+                            code="request_too_large",
+                        ),
+                    )
+                    return
+                if not message.get("more_body"):
+                    break
+            replayed = False
+            original_receive = receive
+
+            async def replay_receive() -> dict[str, Any]:
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await original_receive()
+
+            receive = replay_receive
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start" and message.get("status") == 401:
+                self.auth_failure_limiter.record(client_key)
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 def create_app(
     settings: Settings | None = None,
     gateway: FoundryGateway | None = None,
@@ -242,6 +371,16 @@ def create_app(
         redoc_url=None,
         openapi_url="/openapi.json",
         lifespan=lifespan,
+    )
+    request_limiter = SlidingWindowLimiter(runtime_settings.rate_limit_per_minute)
+    auth_failure_limiter = SlidingWindowLimiter(
+        runtime_settings.auth_failure_limit_per_minute
+    )
+    app.add_middleware(
+        AbuseLimitMiddleware,
+        settings=runtime_settings,
+        request_limiter=request_limiter,
+        auth_failure_limiter=auth_failure_limiter,
     )
     app.state.settings = runtime_settings
     app.state.gateway = runtime_gateway
@@ -496,7 +635,22 @@ def create_app(
     @app.websocket("/api/realtime/ws")
     async def realtime_ws(websocket: WebSocket):
         await websocket.accept()
+        client_key = websocket.client.host if websocket.client else "unknown"
+        if auth_failure_limiter.retry_after(client_key) is not None:
+            await websocket.send_text(
+                json.dumps({
+                    "type": "error",
+                    "error": {
+                        "message": "Too many failed authentication attempts.",
+                        "type": "rate_limit_error",
+                        "code": "auth_rate_limited",
+                    },
+                })
+            )
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
         if not await _authenticate_ws(websocket):
+            auth_failure_limiter.record(client_key)
             await websocket.send_text(
                 json.dumps({
                     "type": "error",

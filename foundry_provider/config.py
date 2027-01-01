@@ -84,6 +84,16 @@ class Settings(BaseSettings):
     allowed_origins: str = ""
     request_timeout_seconds: float = Field(default=120.0, ge=1, le=600)
     max_request_bytes: int = Field(default=2_000_000, ge=1_024, le=20_000_000)
+    # Per-client-IP abuse limits (sliding 60s window, per process).
+    # rate_limit_per_minute caps all HTTP requests so one caller cannot
+    # burn the Azure quota in a loop; auth_failure_limit_per_minute caps
+    # failed key attempts so the provider/admin keys cannot be guessed
+    # at line rate. 0 disables a limit. Clients are keyed by peer IP:
+    # forwarding headers are not trusted (they are spoofable), so behind
+    # a same-host reverse proxy every caller shares one bucket -- raise
+    # or disable these there and rely on platform-level limits instead.
+    rate_limit_per_minute: int = Field(default=600, ge=0, le=100_000)
+    auth_failure_limit_per_minute: int = Field(default=30, ge=0, le=10_000)
 
     @field_validator("foundry_project_endpoint")
     @classmethod

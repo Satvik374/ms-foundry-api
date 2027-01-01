@@ -125,6 +125,8 @@ docker run --rm -p 8000:8000 --env-file .env foundry-relay
 
 For production, set `PUBLIC_BASE_URL` to the public HTTPS origin, such as `https://provider.example.com`. The dashboard automatically appends `/v1`. Terminate TLS at your platform or reverse proxy, keep `.env` out of the image, and add platform-level rate limits appropriate for your Azure quota.
 
+Built-in abuse limits run per process, keyed by peer IP (forwarding headers are not trusted): `MAX_REQUEST_BYTES` caps request bodies by actual bytes received, including chunked uploads with no `Content-Length`; `RATE_LIMIT_PER_MINUTE` (default 600) caps HTTP requests per client; and `AUTH_FAILURE_LIMIT_PER_MINUTE` (default 30) caps failed provider/admin key attempts across HTTP and the realtime WebSocket before `429` responses with `Retry-After` begin. Set either rate limit to `0` to disable it. Behind a same-host reverse proxy every caller shares the proxy's bucket, so raise or disable these there and rely on platform-level limits.
+
 ## Verify changes
 
 ```powershell
